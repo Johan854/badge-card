@@ -5,9 +5,10 @@
  * heure du dernier passage (relative et absolue), passages récents mis en avant, anciens estompés.
  * v2 : droit d'accès (autorisé / bloqué) et musique de chaque personne réglables depuis la carte, écoute de la musique,
  * bandeau « vient de badger » en direct.
+ * v2.1 : « Remplacer le badge » (le prochain badge lu sur le lecteur devient celui de la personne).
  * Style verre, thème clair/sombre automatique, éditeur visuel, textes en français.
  */
-const CARD_VERSION = "2.0.0";
+const CARD_VERSION = "2.1.0";
 
 /* === NUANCE COMMUNE v2 (cartes Johan854) ===
  * Bloc identique dans toutes les cartes. Options : nuance, nuance_perso, intensite.
@@ -53,11 +54,14 @@ const DEFAULTS = {
   controls: true, // droit + musique réglables (entités trouvées automatiquement)
   live_entity: "", // ex. sensor.nom_du_badge : bandeau « vient de badger »
   music_prefix: "switch.espbadgesportail_", // interrupteur de la musique = préfixe + nom en slug
+  learn_entity: "input_text.badge_apprentissage", // prénom (slug) qui attend son nouveau badge
+  learn_message: "input_text.badge_apprentissage_message", // résultat « slug|ok|texte »
 };
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const EMPTY = ["", "unknown", "unavailable", "none", "null", "-", "--", "0"];
 const NO_MUSIC = ["", "aucune", "aucun", "none", "unknown", "unavailable"];
-const IDLE = ["", "aucun", "unknown", "unavailable", "none"];
+const IDLE = ["", "aucun", "apprentissage", "unknown", "unavailable", "none"];
+const MSG_SECONDS = 45; // durée d'affichage du résultat d'un remplacement de badge
 const p2 = (n) => String(n).padStart(2, "0");
 /* Même règle que le filtre slugify de Home Assistant (accents retirés, minuscules, « _ ») */
 const slug = (s) => String(s ?? "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
@@ -94,7 +98,7 @@ class BadgeCard extends HTMLElement {
   static getConfigElement() { return document.createElement("badge-card-editor"); }
   static getStubConfig(hass) {
     const st = (hass && hass.states) || {};
-    const t = Object.keys(st).filter((k) => /^input_text\.badge_[a-z0-9_]+$/.test(k)).slice(0, 8);
+    const t = Object.keys(st).filter((k) => /^input_text\.badge_[a-z0-9_]+$/.test(k) && !/_numero$|^input_text\.badge_apprentissage/.test(k)).slice(0, 8);
     return { ...DEFAULTS, people: t, live_entity: st["sensor.nom_du_badge"] ? "sensor.nom_du_badge" : "" };
   }
   constructor() { super(); this.attachShadow({ mode: "open" }); this._sig = ""; this._open = null; }
@@ -108,12 +112,13 @@ class BadgeCard extends HTMLElement {
   }
   set hass(hass) {
     this._hass = hass; if (!this._config) return;
-    const ids = this._people().flatMap((p) => [p.entity, p.autorise, p.musique]).concat(this._config.live_entity || []);
+    const c = this._config;
+    const ids = this._people().flatMap((p) => [p.entity, p.autorise, p.musique, p.numero]).concat(c.live_entity || [], c.learn_entity || [], c.learn_message || []);
     const sig = ids.map((e) => { const s = e && hass.states[e]; return s ? s.state + "|" + s.last_changed : "x"; }).join(";") + (this._isDark() ? "d" : "l");
     if (sig !== this._sig) { this._sig = sig; this._render(); }
   }
   getCardSize() { return 1 + this._people().length + (this._config.image ? 3 : 0); }
-  /* Entités liées : input_text.badge_<x> -> input_boolean.badge_<x>_autorise / input_select.badge_<x>_musique */
+  /* Entités liées : input_text.badge_<x> -> input_boolean.badge_<x>_autorise / input_select.badge_<x>_musique / input_text.badge_<x>_numero */
   _people() {
     const c = this._config, st = (this._hass && this._hass.states) || {};
     return (c.people || []).map((i) => (typeof i === "string" ? { entity: i } : { ...i })).filter((i) => i && i.entity).map((p) => {
@@ -122,7 +127,10 @@ class BadgeCard extends HTMLElement {
         const a = `input_boolean.${obj}_autorise`, m = `input_select.${obj}_musique`;
         if (p.autorise === undefined && st[a]) p.autorise = a;
         if (p.musique === undefined && st[m]) p.musique = m;
-      } else { delete p.autorise; delete p.musique; }
+        const n = `input_text.${obj}_numero`;
+        if (p.numero === undefined && st[n]) p.numero = n;
+      } else { delete p.autorise; delete p.musique; delete p.numero; }
+      p.slug = p.slug || (p.entity.split(".")[1] || "").replace(/^badge_/, "");
       return p;
     });
   }
@@ -153,7 +161,8 @@ class BadgeCard extends HTMLElement {
       const a = p.autorise && h.states[p.autorise], m = p.musique && h.states[p.musique];
       const blocked = !!a && a.state === "off";
       const music = m && !NO_MUSIC.includes(String(m.state).toLowerCase()) ? m.state : "";
-      return { p, s, name, a, m, blocked, music, ...this._when(s, now) };
+      const n = p.numero && h.states[p.numero], num = n && !EMPTY.includes(String(n.state).trim().toLowerCase()) ? String(n.state).trim() : "";
+      return { p, s, name, a, m, n, num, blocked, music, ...this._when(s, now) };
     });
     if (c.sort_by_recent) rows.sort((a, b) => (b.d ? +b.d : -1) - (a.d ? +a.d : -1));
     const recentMs = Number(c.recent_minutes) * 60000, oldMs = Number(c.old_days) * 864e5;
@@ -161,8 +170,18 @@ class BadgeCard extends HTMLElement {
     const nBlocked = rows.filter((r) => r.blocked).length;
     const sub = [nRecent ? `${nRecent} passage${nRecent > 1 ? "s" : ""} récent${nRecent > 1 ? "s" : ""}` : "Derniers passages", nBlocked ? `${nBlocked} bloqué${nBlocked > 1 ? "s" : ""}` : ""].filter(Boolean).join(" · ");
 
+    /* Remplacement de badge en cours / résultat */
+    const le = c.learn_entity && h.states[c.learn_entity], lm = c.learn_message && h.states[c.learn_message];
+    const learning = le && !EMPTY.includes(String(le.state).trim().toLowerCase()) ? String(le.state).trim() : "";
+    let msg = null;
+    if (lm && lm.state && now - new Date(lm.last_changed) < MSG_SECONDS * 1000) {
+      const [ms, mk, ...mt] = String(lm.state).split("|");
+      if (mk) msg = { slug: ms, ok: mk === "ok", text: mt.join("|") };
+    }
+
     /* Bandeau en direct */
     let live = "";
+    const lr = learning && rows.find((x) => x.p.slug === learning);
     const ls = c.live_entity && h.states[c.live_entity];
     if (ls && !IDLE.includes(String(ls.state).trim().toLowerCase())) {
       const who = String(ls.state).trim(), unk = /^inconnu$/i.test(who);
@@ -171,11 +190,13 @@ class BadgeCard extends HTMLElement {
       const txt = unk ? "Badge inconnu au portail" : r && r.blocked ? `${who} : accès refusé` : `${who} vient de badger`;
       live = `<div class="live ${cls}"><ha-icon icon="${cls === "ok" ? "mdi:door-open" : "mdi:shield-alert"}"></ha-icon><span>${esc(txt)}</span></div>`;
     }
+    if (learning) live = `<div class="live learn"><ha-icon icon="mdi:contactless-payment"></ha-icon><span>${esc(`Passe le nouveau badge${lr ? " de " + lr.name : ""} sur le lecteur…`)}</span></div>`;
 
     const html = rows.map((r) => {
       const age = r.d ? now - r.d : null, cls = !r.d ? (r.raw ? "raw" : "none") : age < recentMs ? "recent" : age > oldMs ? "old" : "";
       const l1 = r.d ? rel(r.d, now) : r.raw ? r.raw : c.empty_text, l2 = r.d ? abs(r.d, now) : r.raw ? "Valeur lue" : "";
-      const hasCtl = !!(r.a || r.m), open = hasCtl && this._open === r.p.entity;
+      const hasCtl = !!(r.a || r.m || r.n), open = hasCtl && this._open === r.p.entity;
+      const waiting = learning && learning === r.p.slug, rmsg = msg && msg.slug === r.p.slug ? msg : null;
       const tag = r.blocked ? `<span class="tag ko">Bloqué</span>` : "";
       const note = r.m ? `<span class="mus${r.music ? "" : " mut"}"><ha-icon icon="mdi:music-note"></ha-icon>${esc(r.music || "Sans musique")}</span>` : "";
       let panel = "";
@@ -187,6 +208,10 @@ class BadgeCard extends HTMLElement {
           ${r.m ? `<div class="ctl music"><ha-icon icon="mdi:music"></ha-icon>
             <select data-act="musique" data-e="${esc(r.p.musique)}" aria-label="Musique de ${esc(r.name)}">${opts.map((o) => `<option value="${esc(o)}"${o === r.m.state ? " selected" : ""}>${esc(o)}</option>`).join("")}</select>
             <button class="play" data-act="play" data-m="${esc(r.music)}" ${r.music ? "" : "disabled"} aria-label="Écouter"><ha-icon icon="mdi:play"></ha-icon></button></div>` : ""}
+          ${r.n ? (waiting
+            ? `<div class="ctl badge wait"><ha-icon icon="mdi:contactless-payment"></ha-icon><span class="lbl">Passe le nouveau badge sur le lecteur…<small>1 minute maximum</small></span><button class="btn" data-act="cancel">Annuler</button></div>`
+            : `<div class="ctl badge"><ha-icon icon="mdi:card-account-details"></ha-icon><span class="lbl">Badge<small>${r.num ? "n° …" + esc(r.num.slice(-4)) : "Aucun badge enregistré"}</small></span><button class="btn" data-act="learn" data-s="${esc(r.p.slug)}">${r.num ? "Remplacer" : "Enregistrer"}</button></div>`) : ""}
+          ${rmsg ? `<div class="msg ${rmsg.ok ? "ok" : "ko"}"><ha-icon icon="${rmsg.ok ? "mdi:check-circle" : "mdi:alert-circle"}"></ha-icon>${esc(rmsg.text)}</div>` : ""}
           <button class="more" data-act="more" data-e="${esc(r.p.entity)}"><ha-icon icon="mdi:history"></ha-icon>Historique</button>
         </div>`;
       }
@@ -231,7 +256,7 @@ class BadgeCard extends HTMLElement {
       .item.blocked .av { background:color-mix(in srgb,var(--bg-ko) 22%,transparent); color:var(--bg-ko); }
       .item.old:not(.open), .item.none:not(.open) { opacity:.55; }
       .item.recent .av { animation:bg-pulse 2.4s ease-out infinite; } @keyframes bg-pulse { 0% { box-shadow:0 0 0 0 color-mix(in srgb, var(--bg-ok) 55%, transparent); } 100% { box-shadow:0 0 0 .7em transparent; } }
-      @media (prefers-reduced-motion: reduce) { .item.recent .av, .live { animation:none; } }
+      @media (prefers-reduced-motion: reduce) { .item.recent .av, .live, .badge.wait ha-icon { animation:none; } }
       .panel { display:flex; flex-direction:column; gap:.5em; padding:0 .85em .8em; animation:bg-in .2s ease-out; }
       .ctl { display:flex; align-items:center; gap:.6em; padding:.55em .7em; border-radius:.8em; background:var(--bg-fill); }
       .sw .lbl { flex:1; font-weight:600; font-size:.92em; } .sw ha-icon { color:var(--bg-ko); } .sw.on ha-icon { color:var(--bg-ok); }
@@ -243,6 +268,14 @@ class BadgeCard extends HTMLElement {
       .music select option { color:#1c2030; background:#fff; }
       .play { flex:none; width:2.2em; height:2.2em; border-radius:50%; display:grid; place-items:center; background:var(--bg-acc); color:#fff; } .play ha-icon { color:#fff; --mdc-icon-size:1.2em; } .play[disabled] { opacity:.35; cursor:default; }
       .play.ping { animation:bg-pulse 1s ease-out; }
+      .badge .lbl { flex:1; display:flex; flex-direction:column; font-weight:600; font-size:.92em; } .badge .lbl small { font-weight:500; font-size:.82em; color:var(--bg-muted); }
+      .badge ha-icon { color:var(--bg-acc); flex:none; }
+      .btn { flex:none; font-size:.82em; font-weight:650; padding:.45em .9em; border-radius:2em; background:var(--bg-acc); color:#fff; }
+      .badge.wait { background:color-mix(in srgb,var(--bg-acc) 16%,transparent); } .badge.wait ha-icon { animation:bg-blink 1.2s ease-in-out infinite; } .badge.wait .btn { background:var(--bg-fill); color:var(--bg-text); }
+      @keyframes bg-blink { 50% { opacity:.3; } }
+      .msg { display:flex; align-items:center; gap:.45em; font-size:.85em; font-weight:600; padding:.45em .7em; border-radius:.8em; } .msg ha-icon { --mdc-icon-size:1.15em; }
+      .msg.ok { color:var(--bg-ok); background:color-mix(in srgb,var(--bg-ok) 14%,transparent); } .msg.ko { color:var(--bg-ko); background:color-mix(in srgb,var(--bg-ko) 14%,transparent); }
+      .live.learn { background:color-mix(in srgb,var(--bg-acc) 85%,transparent); }
       .more { align-self:flex-end; display:flex; align-items:center; gap:.3em; font-size:.8em; color:var(--bg-muted); padding:.2em .3em; } .more ha-icon { --mdc-icon-size:1.1em; }
       .empty { color:var(--bg-muted); text-align:center; padding:.6em; font-size:.85em; }
       @container (max-width: 340px) { .when { font-size:.8em; } .row { gap:.6em; padding:.55em .7em; } }
@@ -261,6 +294,8 @@ class BadgeCard extends HTMLElement {
         if (act === "toggle") { this._open = this._open === e ? null : e; this._sig = ""; this._render(); }
         else if (act === "more") this._more(e);
         else if (act === "droit") this._call("input_boolean", "toggle", { entity_id: e });
+        else if (act === "learn" && this._config.learn_entity) this._call("input_text", "set_value", { entity_id: this._config.learn_entity, value: el.dataset.s });
+        else if (act === "cancel" && this._config.learn_entity) this._call("input_text", "set_value", { entity_id: this._config.learn_entity, value: "" });
         else if (act === "play" && el.dataset.m) {
           const sw = `${this._config.music_prefix || ""}${slug(el.dataset.m)}`;
           this._call("switch", "turn_on", { entity_id: sw });
@@ -272,7 +307,7 @@ class BadgeCard extends HTMLElement {
 }
 
 const LABELS = { ...GV_LABELS, title: "Titre", people: "Personnes (entités « dernier pointage »)", recent_minutes: "Passage récent (minutes)", old_days: "Estompé après (jours)", sort_by_recent: "Trier du plus récent au plus ancien", time_source: "Source de l'heure", empty_text: "Texte si aucun passage", theme: "Thème",
-  image: "Photo du portail (ex. /local/image/portail.jpg)", image_height: "Hauteur de la photo (px)", image_position: "Cadrage de la photo", controls: "Droit d'accès et musique réglables", live_entity: "Capteur du badge lu (bandeau en direct)", music_prefix: "Préfixe des interrupteurs de musique" };
+  image: "Photo du portail (ex. /local/image/portail.jpg)", image_height: "Hauteur de la photo (px)", image_position: "Cadrage de la photo", controls: "Droit d'accès et musique réglables", live_entity: "Capteur du badge lu (bandeau en direct)", music_prefix: "Préfixe des interrupteurs de musique", learn_entity: "Entité « enregistrement en cours » (remplacer le badge)", learn_message: "Entité « résultat de l'enregistrement »" };
 class BadgeCardEditor extends HTMLElement {
   setConfig(config) { this._config = { ...DEFAULTS, ...config }; this._keep = (config.people || []).filter((x) => x && typeof x === "object"); if (!this._form) this._build(); else this._form.data = this._data(); }
   set hass(h) { this._hass = h; if (this._form) this._form.hass = h; }
@@ -290,7 +325,9 @@ class BadgeCardEditor extends HTMLElement {
       { type: "expandable", name: "", title: "Droits, musique et direct", schema: [
         { name: "controls", selector: { boolean: {} } },
         { name: "live_entity", selector: { entity: { domain: ["sensor", "input_text"] } } },
-        { name: "music_prefix", selector: { text: {} } }] },
+        { name: "music_prefix", selector: { text: {} } },
+        { name: "learn_entity", selector: { entity: { domain: ["input_text"] } } },
+        { name: "learn_message", selector: { entity: { domain: ["input_text"] } } }] },
       { type: "grid", name: "", schema: [{ name: "recent_minutes", selector: { number: { min: 1, max: 1440, mode: "box" } } }, { name: "old_days", selector: { number: { min: 1, max: 365, mode: "box" } } },
         { name: "time_source", selector: { select: { mode: "dropdown", options: [{ value: "auto", label: "Automatique (valeur de l'entité)" }, { value: "value", label: "Valeur uniquement" }, { value: "changed", label: "Date de dernier changement" }] } } },
         { name: "theme", selector: { select: { mode: "dropdown", options: [{ value: "auto", label: "Automatique" }, { value: "light", label: "Clair" }, { value: "dark", label: "Sombre" }] } } }] },
@@ -312,6 +349,6 @@ class BadgeCardEditor extends HTMLElement {
 customElements.define("badge-card", BadgeCard);
 customElements.define("badge-card-editor", BadgeCardEditor);
 window.customCards = window.customCards || [];
-window.customCards.push({ type: "badge-card", name: "Badge Card (FR)", description: "Badges du portail : photo, derniers passages, droit d'accès et musique de chaque personne.", preview: true });
+window.customCards.push({ type: "badge-card", name: "Badge Card (FR)", description: "Badges du portail : photo, derniers passages, droit d'accès, musique et remplacement du badge de chaque personne.", preview: true });
 console.info(`%c BADGE-CARD %c v${CARD_VERSION} `, "color:#fff;background:#0f9d63;font-weight:700;border-radius:3px 0 0 3px;padding:2px 4px", "color:#0f9d63;background:#fff;font-weight:700;border-radius:0 3px 3px 0;padding:2px 4px");
 }
