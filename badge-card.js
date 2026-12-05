@@ -6,9 +6,10 @@
  * v2 : droit d'accès (autorisé / bloqué) et musique de chaque personne réglables depuis la carte, écoute de la musique,
  * bandeau « vient de badger » en direct.
  * v2.1 : « Remplacer le badge » (le prochain badge lu sur le lecteur devient celui de la personne).
+ * v2.2 : musique « Selon la saison » (4 musiques, une par saison, saison en cours mise en avant).
  * Style verre, thème clair/sombre automatique, éditeur visuel, textes en français.
  */
-const CARD_VERSION = "2.1.0";
+const CARD_VERSION = "2.2.0";
 
 /* === NUANCE COMMUNE v2 (cartes Johan854) ===
  * Bloc identique dans toutes les cartes. Options : nuance, nuance_perso, intensite.
@@ -56,7 +57,12 @@ const DEFAULTS = {
   music_prefix: "switch.espbadgesportail_", // interrupteur de la musique = préfixe + nom en slug
   learn_entity: "input_text.badge_apprentissage", // prénom (slug) qui attend son nouveau badge
   learn_message: "input_text.badge_apprentissage_message", // résultat « slug|ok|texte »
+  season_entity: "sensor.saison_meteo", // saison en cours (spring/summer/autumn/winter ou en français)
 };
+const SEASON_CHOICE = "Selon la saison";
+/* [clé de l'entité, valeurs reconnues dans le capteur de saison, libellé, icône] */
+const SEASONS = [["printemps", ["spring", "printemps"], "Printemps", "mdi:flower"], ["ete", ["summer", "ete", "été"], "Été", "mdi:white-balance-sunny"],
+  ["automne", ["autumn", "fall", "automne"], "Automne", "mdi:leaf-maple"], ["hiver", ["winter", "hiver"], "Hiver", "mdi:snowflake"]];
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const EMPTY = ["", "unknown", "unavailable", "none", "null", "-", "--", "0"];
 const NO_MUSIC = ["", "aucune", "aucun", "none", "unknown", "unavailable"];
@@ -113,7 +119,7 @@ class BadgeCard extends HTMLElement {
   set hass(hass) {
     this._hass = hass; if (!this._config) return;
     const c = this._config;
-    const ids = this._people().flatMap((p) => [p.entity, p.autorise, p.musique, p.numero]).concat(c.live_entity || [], c.learn_entity || [], c.learn_message || []);
+    const ids = this._people().flatMap((p) => [p.entity, p.autorise, p.musique, p.numero, ...Object.values(p.saisons || {})]).concat(c.live_entity || [], c.learn_entity || [], c.learn_message || [], c.season_entity || []);
     const sig = ids.map((e) => { const s = e && hass.states[e]; return s ? s.state + "|" + s.last_changed : "x"; }).join(";") + (this._isDark() ? "d" : "l");
     if (sig !== this._sig) { this._sig = sig; this._render(); }
   }
@@ -129,7 +135,11 @@ class BadgeCard extends HTMLElement {
         if (p.musique === undefined && st[m]) p.musique = m;
         const n = `input_text.${obj}_numero`;
         if (p.numero === undefined && st[n]) p.numero = n;
-      } else { delete p.autorise; delete p.musique; delete p.numero; }
+        if (p.saisons === undefined) {
+          const ss = {}; SEASONS.forEach(([k]) => { const e = `input_select.${obj}_musique_${k}`; if (st[e]) ss[k] = e; });
+          if (Object.keys(ss).length) p.saisons = ss;
+        }
+      } else { delete p.autorise; delete p.musique; delete p.numero; delete p.saisons; }
       p.slug = p.slug || (p.entity.split(".")[1] || "").replace(/^badge_/, "");
       return p;
     });
@@ -154,15 +164,20 @@ class BadgeCard extends HTMLElement {
   _render() {
     const c = this._config, h = this._hass; if (!c || !h) return;
     const dark = this._isDark(), now = new Date();
+    const ses = c.season_entity && h.states[c.season_entity], sv = ses ? String(ses.state).trim().toLowerCase() : "";
+    const curDef = SEASONS.find((x) => x[1].includes(sv)), curSeason = curDef ? curDef[0] : "";
     const rows = this._people().map((p) => {
       const s = h.states[p.entity];
       const fn = (s && s.attributes.friendly_name) || p.entity;
       const name = p.name || String(fn).replace(/^(badge|accès|acces)\s+/i, "").replace(/\s*-\s*dernier pointage$/i, "");
       const a = p.autorise && h.states[p.autorise], m = p.musique && h.states[p.musique];
       const blocked = !!a && a.state === "off";
-      const music = m && !NO_MUSIC.includes(String(m.state).toLowerCase()) ? m.state : "";
+      const seasonal = !!(m && m.state === SEASON_CHOICE);
+      const se = seasonal && p.saisons && p.saisons[curSeason] && h.states[p.saisons[curSeason]];
+      const eff = seasonal ? (se ? se.state : "") : m ? m.state : "";
+      const music = eff && !NO_MUSIC.includes(String(eff).toLowerCase()) ? eff : "";
       const n = p.numero && h.states[p.numero], num = n && !EMPTY.includes(String(n.state).trim().toLowerCase()) ? String(n.state).trim() : "";
-      return { p, s, name, a, m, n, num, blocked, music, ...this._when(s, now) };
+      return { p, s, name, a, m, n, num, blocked, music, seasonal, ...this._when(s, now) };
     });
     if (c.sort_by_recent) rows.sort((a, b) => (b.d ? +b.d : -1) - (a.d ? +a.d : -1));
     const recentMs = Number(c.recent_minutes) * 60000, oldMs = Number(c.old_days) * 864e5;
@@ -198,16 +213,22 @@ class BadgeCard extends HTMLElement {
       const hasCtl = !!(r.a || r.m || r.n), open = hasCtl && this._open === r.p.entity;
       const waiting = learning && learning === r.p.slug, rmsg = msg && msg.slug === r.p.slug ? msg : null;
       const tag = r.blocked ? `<span class="tag ko">Bloqué</span>` : "";
-      const note = r.m ? `<span class="mus${r.music ? "" : " mut"}"><ha-icon icon="mdi:music-note"></ha-icon>${esc(r.music || "Sans musique")}</span>` : "";
+      const note = r.m ? `<span class="mus${r.music ? "" : " mut"}"><ha-icon icon="${r.seasonal && curDef ? curDef[3] : "mdi:music-note"}"></ha-icon>${esc(r.music || "Sans musique")}</span>` : "";
       let panel = "";
       if (open) {
-        const opts = (r.m && r.m.attributes.options) || [];
+        const opts = ((r.m && r.m.attributes.options) || []).filter((o) => o !== SEASON_CHOICE || r.p.saisons || o === r.m.state);
+        const seasonGrid = r.seasonal && r.p.saisons ? `<div class="seasons">${SEASONS.filter(([k]) => r.p.saisons[k]).map(([k, , lbl, ic]) => {
+          const st = h.states[r.p.saisons[k]], val = st ? st.state : "", ok = val && !NO_MUSIC.includes(String(val).toLowerCase());
+          return `<div class="ctl season${k === curSeason ? " cur" : ""}"><ha-icon icon="${ic}"></ha-icon><span class="sl">${lbl}${k === curSeason ? "<small>en cours</small>" : ""}</span>
+            <select data-act="musique" data-e="${esc(r.p.saisons[k])}" aria-label="Musique de ${esc(r.name)} en ${lbl}">${((st && st.attributes.options) || []).map((o) => `<option value="${esc(o)}"${o === val ? " selected" : ""}>${esc(o)}</option>`).join("")}</select>
+            <button class="play sm" data-act="play" data-m="${esc(ok ? val : "")}" ${ok ? "" : "disabled"} aria-label="Écouter"><ha-icon icon="mdi:play"></ha-icon></button></div>`;
+        }).join("")}</div>` : "";
         panel = `<div class="panel">
           ${r.a ? `<button class="ctl sw ${r.blocked ? "" : "on"}" data-act="droit" data-e="${esc(r.p.autorise)}" role="switch" aria-checked="${!r.blocked}">
             <ha-icon icon="${r.blocked ? "mdi:lock" : "mdi:lock-open-variant"}"></ha-icon><span class="lbl">${r.blocked ? "Badge bloqué" : "Accès autorisé"}</span><span class="knob"><i></i></span></button>` : ""}
           ${r.m ? `<div class="ctl music"><ha-icon icon="mdi:music"></ha-icon>
             <select data-act="musique" data-e="${esc(r.p.musique)}" aria-label="Musique de ${esc(r.name)}">${opts.map((o) => `<option value="${esc(o)}"${o === r.m.state ? " selected" : ""}>${esc(o)}</option>`).join("")}</select>
-            <button class="play" data-act="play" data-m="${esc(r.music)}" ${r.music ? "" : "disabled"} aria-label="Écouter"><ha-icon icon="mdi:play"></ha-icon></button></div>` : ""}
+            ${r.seasonal ? "" : `<button class="play" data-act="play" data-m="${esc(r.music)}" ${r.music ? "" : "disabled"} aria-label="Écouter"><ha-icon icon="mdi:play"></ha-icon></button>`}</div>${seasonGrid}` : ""}
           ${r.n ? (waiting
             ? `<div class="ctl badge wait"><ha-icon icon="mdi:contactless-payment"></ha-icon><span class="lbl">Passe le nouveau badge sur le lecteur…<small>1 minute maximum</small></span><button class="btn" data-act="cancel">Annuler</button></div>`
             : `<div class="ctl badge"><ha-icon icon="mdi:card-account-details"></ha-icon><span class="lbl">Badge<small>${r.num ? "n° …" + esc(r.num.slice(-4)) : "Aucun badge enregistré"}</small></span><button class="btn" data-act="learn" data-s="${esc(r.p.slug)}">${r.num ? "Remplacer" : "Enregistrer"}</button></div>`) : ""}
@@ -268,6 +289,13 @@ class BadgeCard extends HTMLElement {
       .music select option { color:#1c2030; background:#fff; }
       .play { flex:none; width:2.2em; height:2.2em; border-radius:50%; display:grid; place-items:center; background:var(--bg-acc); color:#fff; } .play ha-icon { color:#fff; --mdc-icon-size:1.2em; } .play[disabled] { opacity:.35; cursor:default; }
       .play.ping { animation:bg-pulse 1s ease-out; }
+      .seasons { display:grid; grid-template-columns:1fr; gap:.4em; }
+      @container (min-width: 520px) { .seasons { grid-template-columns:1fr 1fr; } }
+      .season { padding:.4em .6em; gap:.5em; } .season ha-icon { color:var(--bg-muted); flex:none; } .season .sl { flex:none; width:5.2em; font-size:.8em; font-weight:600; color:var(--bg-muted); display:flex; flex-direction:column; line-height:1.15; } .season .sl small { font-size:.85em; font-weight:700; }
+      .season select { flex:1; min-width:0; font:inherit; font-size:.88em; font-weight:600; color:var(--bg-text); background:transparent; border:0; outline:none; cursor:pointer; }
+      .season select option { color:#1c2030; background:#fff; }
+      .season.cur { background:color-mix(in srgb,var(--bg-acc) 18%,transparent); box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--bg-acc) 55%,transparent); } .season.cur ha-icon, .season.cur .sl { color:var(--bg-acc); }
+      .play.sm { width:1.9em; height:1.9em; } .season .play.sm ha-icon { --mdc-icon-size:1.05em; color:#fff; }
       .badge .lbl { flex:1; display:flex; flex-direction:column; font-weight:600; font-size:.92em; } .badge .lbl small { font-weight:500; font-size:.82em; color:var(--bg-muted); }
       .badge ha-icon { color:var(--bg-acc); flex:none; }
       .btn { flex:none; font-size:.82em; font-weight:650; padding:.45em .9em; border-radius:2em; background:var(--bg-acc); color:#fff; }
@@ -307,7 +335,7 @@ class BadgeCard extends HTMLElement {
 }
 
 const LABELS = { ...GV_LABELS, title: "Titre", people: "Personnes (entités « dernier pointage »)", recent_minutes: "Passage récent (minutes)", old_days: "Estompé après (jours)", sort_by_recent: "Trier du plus récent au plus ancien", time_source: "Source de l'heure", empty_text: "Texte si aucun passage", theme: "Thème",
-  image: "Photo du portail (ex. /local/image/portail.jpg)", image_height: "Hauteur de la photo (px)", image_position: "Cadrage de la photo", controls: "Droit d'accès et musique réglables", live_entity: "Capteur du badge lu (bandeau en direct)", music_prefix: "Préfixe des interrupteurs de musique", learn_entity: "Entité « enregistrement en cours » (remplacer le badge)", learn_message: "Entité « résultat de l'enregistrement »" };
+  image: "Photo du portail (ex. /local/image/portail.jpg)", image_height: "Hauteur de la photo (px)", image_position: "Cadrage de la photo", controls: "Droit d'accès et musique réglables", live_entity: "Capteur du badge lu (bandeau en direct)", music_prefix: "Préfixe des interrupteurs de musique", learn_entity: "Entité « enregistrement en cours » (remplacer le badge)", learn_message: "Entité « résultat de l'enregistrement »", season_entity: "Capteur de saison (musique « Selon la saison »)" };
 class BadgeCardEditor extends HTMLElement {
   setConfig(config) { this._config = { ...DEFAULTS, ...config }; this._keep = (config.people || []).filter((x) => x && typeof x === "object"); if (!this._form) this._build(); else this._form.data = this._data(); }
   set hass(h) { this._hass = h; if (this._form) this._form.hass = h; }
@@ -327,7 +355,8 @@ class BadgeCardEditor extends HTMLElement {
         { name: "live_entity", selector: { entity: { domain: ["sensor", "input_text"] } } },
         { name: "music_prefix", selector: { text: {} } },
         { name: "learn_entity", selector: { entity: { domain: ["input_text"] } } },
-        { name: "learn_message", selector: { entity: { domain: ["input_text"] } } }] },
+        { name: "learn_message", selector: { entity: { domain: ["input_text"] } } },
+        { name: "season_entity", selector: { entity: { domain: ["sensor", "input_select", "select"] } } }] },
       { type: "grid", name: "", schema: [{ name: "recent_minutes", selector: { number: { min: 1, max: 1440, mode: "box" } } }, { name: "old_days", selector: { number: { min: 1, max: 365, mode: "box" } } },
         { name: "time_source", selector: { select: { mode: "dropdown", options: [{ value: "auto", label: "Automatique (valeur de l'entité)" }, { value: "value", label: "Valeur uniquement" }, { value: "changed", label: "Date de dernier changement" }] } } },
         { name: "theme", selector: { select: { mode: "dropdown", options: [{ value: "auto", label: "Automatique" }, { value: "light", label: "Clair" }, { value: "dark", label: "Sombre" }] } } }] },
@@ -349,6 +378,6 @@ class BadgeCardEditor extends HTMLElement {
 customElements.define("badge-card", BadgeCard);
 customElements.define("badge-card-editor", BadgeCardEditor);
 window.customCards = window.customCards || [];
-window.customCards.push({ type: "badge-card", name: "Badge Card (FR)", description: "Badges du portail : photo, derniers passages, droit d'accès, musique et remplacement du badge de chaque personne.", preview: true });
+window.customCards.push({ type: "badge-card", name: "Badge Card (FR)", description: "Badges du portail : photo, derniers passages, droit d'accès, musique (fixe ou selon la saison) et remplacement du badge de chaque personne.", preview: true });
 console.info(`%c BADGE-CARD %c v${CARD_VERSION} `, "color:#fff;background:#0f9d63;font-weight:700;border-radius:3px 0 0 3px;padding:2px 4px", "color:#0f9d63;background:#fff;font-weight:700;border-radius:0 3px 3px 0;padding:2px 4px");
 }

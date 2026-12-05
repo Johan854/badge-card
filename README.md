@@ -7,6 +7,7 @@ Carte Home Assistant « **badges du portail** » : photo du portail en tête, un
 - **Droit d'accès** : un appui sur une personne ouvre son panneau avec l'interrupteur « Accès autorisé / Badge bloqué ». Les badges bloqués sont signalés en rouge.
 - **Musique** de chaque personne : liste déroulante pour la changer, bouton ▶ pour l'écouter sur l'enceinte du portail.
 - **Bandeau en direct** : « Johan vient de badger », « accès refusé » ou « Badge inconnu » pendant le passage.
+- **Musique selon la saison** (v2.2) : choisir « Selon la saison » dans la musique d'une personne affiche ses 4 musiques (printemps, été, automne, hiver), la saison en cours mise en avant, chacune avec son bouton ▶.
 - **Remplacer le badge** (v2.1) : bouton dans le panneau de la personne ; le prochain badge passé sur le lecteur devient le sien (1 minute maximum, bouton Annuler). Le résultat s'affiche dans le panneau (« Nouveau badge enregistré » ou « Ce badge est déjà celui de … »).
 
 ## Installation (HACS)
@@ -33,6 +34,7 @@ La carte part de l'entité « dernier pointage » et trouve seule les deux autre
 | `input_text.badge_<prenom>` | Dernier pointage (obligatoire) |
 | `input_boolean.badge_<prenom>_autorise` | Droit d'accès, ON = autorisé (facultatif) |
 | `input_select.badge_<prenom>_musique` | Musique jouée au passage, `Aucune` = pas de musique (facultatif) |
+| `input_select.badge_<prenom>_musique_printemps` / `_ete` / `_automne` / `_hiver` | Musiques de saison, utilisées si la musique vaut `Selon la saison` (facultatif) |
 | `input_text.badge_<prenom>_numero` | Numéro de son badge : affiche « Remplacer le badge » (facultatif) |
 
 Le remplacement de badge utilise aussi deux entités communes : `learn_entity` (la carte y écrit le prénom en slug de la personne qui attend son badge, vide = rien en cours) et `learn_message` (résultat `slug|ok|texte` ou `slug|ko|texte`, écrit par l'automatisation d'enregistrement). Le package Home Assistant qui va avec (lecteur Wiegand sur ESPHome) gère la lecture et l'enregistrement.
@@ -61,6 +63,7 @@ Le bouton ▶ allume l'interrupteur `music_prefix` + nom de la musique en slug (
 | `controls` | `true` | Droit d'accès et musique réglables depuis la carte |
 | `live_entity` | – | Capteur du nom du badge lu (ex. `sensor.nom_du_badge`) pour le bandeau en direct |
 | `music_prefix` | `switch.espbadgesportail_` | Début des interrupteurs de musique de l'ESP |
+| `season_entity` | `sensor.saison_meteo` | Saison en cours (`spring`/`summer`/`autumn`/`winter` ou en français) |
 | `learn_entity` | `input_text.badge_apprentissage` | Personne qui attend son nouveau badge |
 | `learn_message` | `input_text.badge_apprentissage_message` | Résultat du dernier enregistrement |
 | `recent_minutes` | `60` | Un passage plus récent est mis en avant |
