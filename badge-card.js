@@ -1,11 +1,13 @@
 { // bloc isolé
 /*
  * Badge Card (FR)
- * Carte Home Assistant « derniers passages de badge » : une ligne par personne avec initiales, heure du dernier passage
- * (relative et absolue), passages récents mis en avant, anciens estompés mais toujours visibles.
+ * Carte Home Assistant « badges du portail » : photo du portail en tête, une ligne par personne avec initiales,
+ * heure du dernier passage (relative et absolue), passages récents mis en avant, anciens estompés.
+ * v2 : droit d'accès (autorisé / bloqué) et musique de chaque personne réglables depuis la carte, écoute de la musique,
+ * bandeau « vient de badger » en direct.
  * Style verre, thème clair/sombre automatique, éditeur visuel, textes en français.
  */
-const CARD_VERSION = "1.0.0";
+const CARD_VERSION = "2.0.0";
 
 /* === NUANCE COMMUNE v2 (cartes Johan854) ===
  * Bloc identique dans toutes les cartes. Options : nuance, nuance_perso, intensite.
@@ -39,16 +41,26 @@ const GV_LABELS = { nuance: "Nuance de couleur", nuance_perso: "Couleur personna
 /* === FIN NUANCE COMMUNE === */
 const DEFAULTS = {
   title: "Accès", theme: "auto", ...GV_DEFAULTS,
-  people: [], // [{ entity, name, icon }] ou noms d'entités (input_text, sensor, datetime…)
+  people: [], // [{ entity, name, icon, autorise, musique }] ou noms d'entités (input_text, sensor, datetime…)
   recent_minutes: 60, // passage « récent » (mis en avant)
   old_days: 7, // au-delà, la ligne est estompée
   sort_by_recent: false,
   time_source: "auto", // auto = valeur lue dans l'entité, sinon date de changement ; value ; changed
   empty_text: "Pas encore de passage",
+  image: "", // photo du portail en tête, ex. /local/image/portail.jpg
+  image_height: 170, // hauteur de la photo (px)
+  image_position: "center", // cadrage de la photo (CSS object-position)
+  controls: true, // droit + musique réglables (entités trouvées automatiquement)
+  live_entity: "", // ex. sensor.nom_du_badge : bandeau « vient de badger »
+  music_prefix: "switch.espbadgesportail_", // interrupteur de la musique = préfixe + nom en slug
 };
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const EMPTY = ["", "unknown", "unavailable", "none", "null", "-", "--", "0"];
+const NO_MUSIC = ["", "aucune", "aucun", "none", "unknown", "unavailable"];
+const IDLE = ["", "aucun", "unknown", "unavailable", "none"];
 const p2 = (n) => String(n).padStart(2, "0");
+/* Même règle que le filtre slugify de Home Assistant (accents retirés, minuscules, « _ ») */
+const slug = (s) => String(s ?? "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "");
 
 /* Lit une date dans des formats courants : ISO, « 28/10/2026 18:42 », « 18:42 », timestamp */
 function parseWhen(raw, now = new Date()) {
@@ -81,10 +93,11 @@ const initials = (n) => { const w = String(n).trim().split(/[\s_-]+/).filter(Boo
 class BadgeCard extends HTMLElement {
   static getConfigElement() { return document.createElement("badge-card-editor"); }
   static getStubConfig(hass) {
-    const t = Object.keys((hass && hass.states) || {}).filter((k) => k.startsWith("input_text.badge")).slice(0, 4);
-    return { ...DEFAULTS, people: t };
+    const st = (hass && hass.states) || {};
+    const t = Object.keys(st).filter((k) => /^input_text\.badge_[a-z0-9_]+$/.test(k)).slice(0, 8);
+    return { ...DEFAULTS, people: t, live_entity: st["sensor.nom_du_badge"] ? "sensor.nom_du_badge" : "" };
   }
-  constructor() { super(); this.attachShadow({ mode: "open" }); this._sig = ""; }
+  constructor() { super(); this.attachShadow({ mode: "open" }); this._sig = ""; this._open = null; }
   connectedCallback() { this._iv = setInterval(() => { this._sig = ""; if (this._hass) this._render(); }, 30000); }
   disconnectedCallback() { clearInterval(this._iv); }
   setConfig(config) {
@@ -95,11 +108,24 @@ class BadgeCard extends HTMLElement {
   }
   set hass(hass) {
     this._hass = hass; if (!this._config) return;
-    const sig = this._people().map((p) => { const s = hass.states[p.entity]; return s ? s.state + "|" + s.last_changed : "x"; }).join(";") + (this._isDark() ? "d" : "l");
+    const ids = this._people().flatMap((p) => [p.entity, p.autorise, p.musique]).concat(this._config.live_entity || []);
+    const sig = ids.map((e) => { const s = e && hass.states[e]; return s ? s.state + "|" + s.last_changed : "x"; }).join(";") + (this._isDark() ? "d" : "l");
     if (sig !== this._sig) { this._sig = sig; this._render(); }
   }
-  getCardSize() { return 1 + this._people().length; }
-  _people() { return (this._config.people || []).map((i) => (typeof i === "string" ? { entity: i } : i)).filter((i) => i && i.entity); }
+  getCardSize() { return 1 + this._people().length + (this._config.image ? 3 : 0); }
+  /* Entités liées : input_text.badge_<x> -> input_boolean.badge_<x>_autorise / input_select.badge_<x>_musique */
+  _people() {
+    const c = this._config, st = (this._hass && this._hass.states) || {};
+    return (c.people || []).map((i) => (typeof i === "string" ? { entity: i } : { ...i })).filter((i) => i && i.entity).map((p) => {
+      if (c.controls !== false) {
+        const obj = p.entity.split(".")[1] || "";
+        const a = `input_boolean.${obj}_autorise`, m = `input_select.${obj}_musique`;
+        if (p.autorise === undefined && st[a]) p.autorise = a;
+        if (p.musique === undefined && st[m]) p.musique = m;
+      } else { delete p.autorise; delete p.musique; }
+      return p;
+    });
+  }
   _isDark() {
     const t = this._config && this._config.theme;
     if (t === "dark") return true; if (t === "light") return false;
@@ -115,51 +141,138 @@ class BadgeCard extends HTMLElement {
     if (c.time_source === "auto" && !empty && s.state) return { d: null, raw: s.state };
     return { d: null, raw: "" };
   }
+  _call(domain, service, data) { if (this._hass) this._hass.callService(domain, service, data); }
+  _more(entityId) { this.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId }, bubbles: true, composed: true })); }
   _render() {
     const c = this._config, h = this._hass; if (!c || !h) return;
     const dark = this._isDark(), now = new Date();
     const rows = this._people().map((p) => {
       const s = h.states[p.entity];
       const fn = (s && s.attributes.friendly_name) || p.entity;
-      const name = p.name || String(fn).replace(/^(badge|accès|acces)\s+/i, "");
-      return { p, s, name, ...this._when(s, now) };
+      const name = p.name || String(fn).replace(/^(badge|accès|acces)\s+/i, "").replace(/\s*-\s*dernier pointage$/i, "");
+      const a = p.autorise && h.states[p.autorise], m = p.musique && h.states[p.musique];
+      const blocked = !!a && a.state === "off";
+      const music = m && !NO_MUSIC.includes(String(m.state).toLowerCase()) ? m.state : "";
+      return { p, s, name, a, m, blocked, music, ...this._when(s, now) };
     });
     if (c.sort_by_recent) rows.sort((a, b) => (b.d ? +b.d : -1) - (a.d ? +a.d : -1));
     const recentMs = Number(c.recent_minutes) * 60000, oldMs = Number(c.old_days) * 864e5;
     const nRecent = rows.filter((r) => r.d && now - r.d < recentMs).length;
+    const nBlocked = rows.filter((r) => r.blocked).length;
+    const sub = [nRecent ? `${nRecent} passage${nRecent > 1 ? "s" : ""} récent${nRecent > 1 ? "s" : ""}` : "Derniers passages", nBlocked ? `${nBlocked} bloqué${nBlocked > 1 ? "s" : ""}` : ""].filter(Boolean).join(" · ");
+
+    /* Bandeau en direct */
+    let live = "";
+    const ls = c.live_entity && h.states[c.live_entity];
+    if (ls && !IDLE.includes(String(ls.state).trim().toLowerCase())) {
+      const who = String(ls.state).trim(), unk = /^inconnu$/i.test(who);
+      const r = rows.find((x) => x.name.toLowerCase() === who.toLowerCase() || slug(x.name) === slug(who));
+      const cls = unk || (r && r.blocked) ? "ko" : "ok";
+      const txt = unk ? "Badge inconnu au portail" : r && r.blocked ? `${who} : accès refusé` : `${who} vient de badger`;
+      live = `<div class="live ${cls}"><ha-icon icon="${cls === "ok" ? "mdi:door-open" : "mdi:shield-alert"}"></ha-icon><span>${esc(txt)}</span></div>`;
+    }
+
     const html = rows.map((r) => {
       const age = r.d ? now - r.d : null, cls = !r.d ? (r.raw ? "raw" : "none") : age < recentMs ? "recent" : age > oldMs ? "old" : "";
-      const l1 = r.d ? rel(r.d, now) : r.raw ? r.raw : c.empty_text, l2 = r.d ? abs(r.d, now) : "";
-      return `<button class="row ${cls}" data-e="${esc(r.p.entity)}"><span class="av">${r.p.icon ? `<ha-icon icon="${esc(r.p.icon)}"></ha-icon>` : esc(initials(r.name))}</span>
-        <span class="who"><b>${esc(r.name)}</b><small>${esc(l2 || (r.d ? "" : r.raw ? "Valeur lue" : ""))}</small></span><span class="when ${r.d ? "" : "mut"}">${esc(l1)}</span></button>`;
+      const l1 = r.d ? rel(r.d, now) : r.raw ? r.raw : c.empty_text, l2 = r.d ? abs(r.d, now) : r.raw ? "Valeur lue" : "";
+      const hasCtl = !!(r.a || r.m), open = hasCtl && this._open === r.p.entity;
+      const tag = r.blocked ? `<span class="tag ko">Bloqué</span>` : "";
+      const note = r.m ? `<span class="mus${r.music ? "" : " mut"}"><ha-icon icon="mdi:music-note"></ha-icon>${esc(r.music || "Sans musique")}</span>` : "";
+      let panel = "";
+      if (open) {
+        const opts = (r.m && r.m.attributes.options) || [];
+        panel = `<div class="panel">
+          ${r.a ? `<button class="ctl sw ${r.blocked ? "" : "on"}" data-act="droit" data-e="${esc(r.p.autorise)}" role="switch" aria-checked="${!r.blocked}">
+            <ha-icon icon="${r.blocked ? "mdi:lock" : "mdi:lock-open-variant"}"></ha-icon><span class="lbl">${r.blocked ? "Badge bloqué" : "Accès autorisé"}</span><span class="knob"><i></i></span></button>` : ""}
+          ${r.m ? `<div class="ctl music"><ha-icon icon="mdi:music"></ha-icon>
+            <select data-act="musique" data-e="${esc(r.p.musique)}" aria-label="Musique de ${esc(r.name)}">${opts.map((o) => `<option value="${esc(o)}"${o === r.m.state ? " selected" : ""}>${esc(o)}</option>`).join("")}</select>
+            <button class="play" data-act="play" data-m="${esc(r.music)}" ${r.music ? "" : "disabled"} aria-label="Écouter"><ha-icon icon="mdi:play"></ha-icon></button></div>` : ""}
+          <button class="more" data-act="more" data-e="${esc(r.p.entity)}"><ha-icon icon="mdi:history"></ha-icon>Historique</button>
+        </div>`;
+      }
+      return `<div class="item ${cls}${r.blocked ? " blocked" : ""}${open ? " open" : ""}">
+        <button class="row" data-act="${hasCtl ? "toggle" : "more"}" data-e="${esc(r.p.entity)}" aria-expanded="${open}"><span class="av">${r.p.icon ? `<ha-icon icon="${esc(r.p.icon)}"></ha-icon>` : esc(initials(r.name))}</span>
+          <span class="who"><b>${esc(r.name)}${tag}</b><small>${note || esc(l2)}</small></span><span class="when ${r.d ? "" : "mut"}">${esc(l1)}${note && l2 ? `<small>${esc(l2)}</small>` : ""}</span>
+          ${hasCtl ? `<ha-icon class="chev" icon="mdi:chevron-down"></ha-icon>` : ""}</button>${panel}</div>`;
     }).join("");
+
+    const head = c.image
+      ? `<div class="hero" style="--ih:${Math.max(60, Number(c.image_height) || 170)}px"><img src="${esc(c.image)}" alt="" style="object-position:${esc(c.image_position || "center")}"><div class="shade"></div>
+          <div class="ht"><b>${esc(c.title)}</b><small>${esc(sub)}</small></div>${live}</div>`
+      : `<div class="head"><b>${esc(c.title)}</b><small>${esc(sub)}</small></div>${live}`;
+
     this.shadowRoot.innerHTML = `<style>
       * { box-sizing:border-box; }
-      ha-card.dark { --bg-text:#f4f6fb; --bg-muted:#a9afc0; --bg-bg:var(--g-bg-x,linear-gradient(160deg,#1b1e32 0%,#1d2230 55%,#162a2a 100%)); --bg-border:rgba(255,255,255,.14); --bg-shadow:0 .6em 2em rgba(0,0,0,.35); --bg-glass:rgba(255,255,255,.07); --bg-glass-b:rgba(255,255,255,.13); --bg-fill:rgba(255,255,255,.12); --bg-ok:#4ee0a0; }
-      ha-card.light { --bg-text:#1c2030; --bg-muted:#5d6477; --bg-bg:var(--g-bg-x,linear-gradient(160deg,#f8f9fd 0%,#eef1f8 55%,#eaf5f1 100%)); --bg-border:rgba(20,24,40,.12); --bg-shadow:0 .4em 1.4em rgba(20,24,40,.12); --bg-glass:rgba(255,255,255,.7); --bg-glass-b:rgba(20,24,40,.1); --bg-fill:rgba(20,24,40,.08); --bg-ok:#0f9d63; }
+      ha-card.dark { --bg-text:#f4f6fb; --bg-muted:#a9afc0; --bg-bg:var(--g-bg-x,linear-gradient(160deg,#1b1e32 0%,#1d2230 55%,#162a2a 100%)); --bg-border:rgba(255,255,255,.14); --bg-shadow:0 .6em 2em rgba(0,0,0,.35); --bg-glass:rgba(255,255,255,.07); --bg-glass-b:rgba(255,255,255,.13); --bg-fill:rgba(255,255,255,.12); --bg-ok:#4ee0a0; --bg-ko:#ff6b6b; --bg-acc:var(--acc-ui-x,#7fb3ff); }
+      ha-card.light { --bg-text:#1c2030; --bg-muted:#5d6477; --bg-bg:var(--g-bg-x,linear-gradient(160deg,#f8f9fd 0%,#eef1f8 55%,#eaf5f1 100%)); --bg-border:rgba(20,24,40,.12); --bg-shadow:0 .4em 1.4em rgba(20,24,40,.12); --bg-glass:rgba(255,255,255,.7); --bg-glass-b:rgba(20,24,40,.1); --bg-fill:rgba(20,24,40,.08); --bg-ok:#0f9d63; --bg-ko:#d93b3b; --bg-acc:var(--acc-ui-x,#2d6fd6); }
       ha-card { container-type:inline-size; display:flex; flex-direction:column; gap:10px; padding:16px; color:var(--bg-text); border-radius:24px; border:1px solid var(--bg-border); background:var(--bg-bg); box-shadow:var(--bg-shadow); overflow:hidden; }
       button { font:inherit; color:inherit; cursor:pointer; border:0; background:none; padding:0; text-align:left; -webkit-tap-highlight-color:transparent; }
       ha-icon { --mdc-icon-size:1.3em; }
       .head { display:flex; align-items:center; justify-content:space-between; gap:12px; } .head b { font-size:1.1em; font-weight:650; } .head small { color:var(--bg-muted); font-size:.8em; }
-      .row { display:flex; align-items:center; gap:.8em; padding:.6em .85em; border-radius:1em; background:var(--bg-glass); border:1px solid var(--bg-glass-b); -webkit-backdrop-filter:blur(18px) saturate(140%); backdrop-filter:blur(18px) saturate(140%); }
+      .hero { position:relative; margin:-16px -16px 2px; height:var(--ih); overflow:hidden; }
+      .hero img { width:100%; height:100%; object-fit:cover; display:block; }
+      .hero .shade { position:absolute; inset:0; background:linear-gradient(180deg,rgba(0,0,0,.05) 30%,rgba(0,0,0,.62) 100%); }
+      .hero .ht { position:absolute; left:16px; right:16px; bottom:12px; display:flex; align-items:flex-end; justify-content:space-between; gap:10px; color:#fff; text-shadow:0 1px 4px rgba(0,0,0,.5); }
+      .hero .ht b { font-size:1.25em; font-weight:700; } .hero .ht small { font-size:.8em; opacity:.92; text-align:right; }
+      .hero .live { position:absolute; top:12px; left:12px; right:12px; }
+      .live { display:flex; align-items:center; gap:.5em; padding:.5em .8em; border-radius:.9em; font-weight:620; font-size:.9em; color:#fff; -webkit-backdrop-filter:blur(14px); backdrop-filter:blur(14px); animation:bg-in .35s ease-out; }
+      .live.ok { background:color-mix(in srgb,var(--bg-ok) 82%,transparent); } .live.ko { background:color-mix(in srgb,var(--bg-ko) 85%,transparent); }
+      @keyframes bg-in { from { opacity:0; transform:translateY(-6px); } }
+      .item { border-radius:1em; background:var(--bg-glass); border:1px solid var(--bg-glass-b); -webkit-backdrop-filter:blur(18px) saturate(140%); backdrop-filter:blur(18px) saturate(140%); overflow:hidden; }
+      .row { width:100%; display:flex; align-items:center; gap:.8em; padding:.6em .85em; }
       .av { flex:none; width:2.5em; height:2.5em; border-radius:50%; display:grid; place-items:center; font-weight:700; font-size:.85em; background:var(--bg-fill); color:var(--bg-text); }
-      .who { flex:1; min-width:0; display:flex; flex-direction:column; } .who b { font-weight:620; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; } .who small { color:var(--bg-muted); font-size:.78em; min-height:1em; }
-      .when { font-weight:650; font-size:.9em; text-align:right; white-space:nowrap; } .when.mut { color:var(--bg-muted); font-weight:500; font-size:.82em; white-space:normal; }
-      .row.recent { border-color:var(--bg-ok); background:color-mix(in srgb, var(--bg-ok) 14%, transparent); } .row.recent .av { background:var(--bg-ok); color:#06241a; } .row.recent .when { color:var(--bg-ok); }
-      .row.old, .row.none { opacity:.55; }
-      .row.recent .av { animation:bg-pulse 2.4s ease-out infinite; } @keyframes bg-pulse { 0% { box-shadow:0 0 0 0 color-mix(in srgb, var(--bg-ok) 55%, transparent); } 100% { box-shadow:0 0 0 .7em transparent; } }
-      @media (prefers-reduced-motion: reduce) { .row.recent .av { animation:none; } }
+      .who { flex:1; min-width:0; display:flex; flex-direction:column; } .who b { font-weight:620; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; display:flex; align-items:center; gap:.45em; }
+      .who small { color:var(--bg-muted); font-size:.78em; min-height:1em; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+      .mus { display:inline-flex; align-items:center; gap:.15em; } .mus ha-icon { --mdc-icon-size:1.05em; } .mus.mut { opacity:.7; }
+      .tag { font-size:.68em; font-weight:700; padding:.15em .55em; border-radius:1em; letter-spacing:.02em; } .tag.ko { background:color-mix(in srgb,var(--bg-ko) 18%,transparent); color:var(--bg-ko); }
+      .when { font-weight:650; font-size:.9em; text-align:right; white-space:nowrap; display:flex; flex-direction:column; align-items:flex-end; } .when small { font-weight:500; font-size:.78em; color:var(--bg-muted); } .when.mut { color:var(--bg-muted); font-weight:500; font-size:.82em; white-space:normal; }
+      .chev { flex:none; color:var(--bg-muted); transition:transform .2s; } .open .chev { transform:rotate(180deg); }
+      .item.recent { border-color:var(--bg-ok); background:color-mix(in srgb, var(--bg-ok) 14%, transparent); } .item.recent .av { background:var(--bg-ok); color:#06241a; } .item.recent .when { color:var(--bg-ok); }
+      .item.blocked .av { background:color-mix(in srgb,var(--bg-ko) 22%,transparent); color:var(--bg-ko); }
+      .item.old:not(.open), .item.none:not(.open) { opacity:.55; }
+      .item.recent .av { animation:bg-pulse 2.4s ease-out infinite; } @keyframes bg-pulse { 0% { box-shadow:0 0 0 0 color-mix(in srgb, var(--bg-ok) 55%, transparent); } 100% { box-shadow:0 0 0 .7em transparent; } }
+      @media (prefers-reduced-motion: reduce) { .item.recent .av, .live { animation:none; } }
+      .panel { display:flex; flex-direction:column; gap:.5em; padding:0 .85em .8em; animation:bg-in .2s ease-out; }
+      .ctl { display:flex; align-items:center; gap:.6em; padding:.55em .7em; border-radius:.8em; background:var(--bg-fill); }
+      .sw .lbl { flex:1; font-weight:600; font-size:.92em; } .sw ha-icon { color:var(--bg-ko); } .sw.on ha-icon { color:var(--bg-ok); }
+      .knob { flex:none; width:2.6em; height:1.5em; border-radius:1em; background:color-mix(in srgb,var(--bg-ko) 55%,transparent); position:relative; transition:background .2s; }
+      .knob i { position:absolute; top:.2em; left:.2em; width:1.1em; height:1.1em; border-radius:50%; background:#fff; box-shadow:0 1px 3px rgba(0,0,0,.3); transition:left .2s; }
+      .sw.on .knob { background:var(--bg-ok); } .sw.on .knob i { left:1.3em; }
+      .music ha-icon { color:var(--bg-acc); flex:none; }
+      .music select { flex:1; min-width:0; font:inherit; font-size:.92em; font-weight:600; color:var(--bg-text); background:transparent; border:0; outline:none; padding:.15em 0; cursor:pointer; appearance:auto; }
+      .music select option { color:#1c2030; background:#fff; }
+      .play { flex:none; width:2.2em; height:2.2em; border-radius:50%; display:grid; place-items:center; background:var(--bg-acc); color:#fff; } .play ha-icon { color:#fff; --mdc-icon-size:1.2em; } .play[disabled] { opacity:.35; cursor:default; }
+      .play.ping { animation:bg-pulse 1s ease-out; }
+      .more { align-self:flex-end; display:flex; align-items:center; gap:.3em; font-size:.8em; color:var(--bg-muted); padding:.2em .3em; } .more ha-icon { --mdc-icon-size:1.1em; }
       .empty { color:var(--bg-muted); text-align:center; padding:.6em; font-size:.85em; }
+      @container (max-width: 340px) { .when { font-size:.8em; } .row { gap:.6em; padding:.55em .7em; } }
     </style>
     <ha-card class="${dark ? "dark" : "light"}" style="${gvStyle(c, dark)}">
-      <div class="head"><b>${esc(c.title)}</b><small>${nRecent ? `${nRecent} passage${nRecent > 1 ? "s" : ""} récent${nRecent > 1 ? "s" : ""}` : "Derniers passages"}</small></div>
+      ${head}
       ${html || `<div class="empty">Ajoute des personnes dans la configuration.</div>`}
     </ha-card>`;
-    this.shadowRoot.querySelectorAll(".row").forEach((el) => el.addEventListener("click", () => this.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId: el.dataset.e }, bubbles: true, composed: true }))));
+
+    const root = this.shadowRoot;
+    root.querySelectorAll("[data-act]").forEach((el) => {
+      const act = el.dataset.act, e = el.dataset.e;
+      if (act === "musique") { el.addEventListener("change", () => this._call("input_select", "select_option", { entity_id: e, option: el.value })); return; }
+      el.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        if (act === "toggle") { this._open = this._open === e ? null : e; this._sig = ""; this._render(); }
+        else if (act === "more") this._more(e);
+        else if (act === "droit") this._call("input_boolean", "toggle", { entity_id: e });
+        else if (act === "play" && el.dataset.m) {
+          const sw = `${this._config.music_prefix || ""}${slug(el.dataset.m)}`;
+          this._call("switch", "turn_on", { entity_id: sw });
+          el.classList.remove("ping"); void el.offsetWidth; el.classList.add("ping");
+        }
+      });
+    });
   }
 }
 
-const LABELS = { ...GV_LABELS, title: "Titre", people: "Personnes (entités)", recent_minutes: "Passage récent (minutes)", old_days: "Estompé après (jours)", sort_by_recent: "Trier du plus récent au plus ancien", time_source: "Source de l'heure", empty_text: "Texte si aucun passage", theme: "Thème" };
+const LABELS = { ...GV_LABELS, title: "Titre", people: "Personnes (entités « dernier pointage »)", recent_minutes: "Passage récent (minutes)", old_days: "Estompé après (jours)", sort_by_recent: "Trier du plus récent au plus ancien", time_source: "Source de l'heure", empty_text: "Texte si aucun passage", theme: "Thème",
+  image: "Photo du portail (ex. /local/image/portail.jpg)", image_height: "Hauteur de la photo (px)", image_position: "Cadrage de la photo", controls: "Droit d'accès et musique réglables", live_entity: "Capteur du badge lu (bandeau en direct)", music_prefix: "Préfixe des interrupteurs de musique" };
 class BadgeCardEditor extends HTMLElement {
   setConfig(config) { this._config = { ...DEFAULTS, ...config }; this._keep = (config.people || []).filter((x) => x && typeof x === "object"); if (!this._form) this._build(); else this._form.data = this._data(); }
   set hass(h) { this._hass = h; if (this._form) this._form.hass = h; }
@@ -170,6 +283,14 @@ class BadgeCardEditor extends HTMLElement {
     el.schema = [
       { name: "title", selector: { text: {} } },
       { name: "people", selector: { entity: { multiple: true, domain: ["input_text", "input_datetime", "sensor", "text"] } } },
+      { type: "expandable", name: "", title: "Photo du portail", schema: [
+        { name: "image", selector: { text: {} } },
+        { type: "grid", name: "", schema: [{ name: "image_height", selector: { number: { min: 60, max: 500, step: 10, mode: "box" } } },
+          { name: "image_position", selector: { select: { mode: "dropdown", options: [{ value: "center", label: "Centre" }, { value: "top", label: "Haut" }, { value: "bottom", label: "Bas" }] } } }] }] },
+      { type: "expandable", name: "", title: "Droits, musique et direct", schema: [
+        { name: "controls", selector: { boolean: {} } },
+        { name: "live_entity", selector: { entity: { domain: ["sensor", "input_text"] } } },
+        { name: "music_prefix", selector: { text: {} } }] },
       { type: "grid", name: "", schema: [{ name: "recent_minutes", selector: { number: { min: 1, max: 1440, mode: "box" } } }, { name: "old_days", selector: { number: { min: 1, max: 365, mode: "box" } } },
         { name: "time_source", selector: { select: { mode: "dropdown", options: [{ value: "auto", label: "Automatique (valeur de l'entité)" }, { value: "value", label: "Valeur uniquement" }, { value: "changed", label: "Date de dernier changement" }] } } },
         { name: "theme", selector: { select: { mode: "dropdown", options: [{ value: "auto", label: "Automatique" }, { value: "light", label: "Clair" }, { value: "dark", label: "Sombre" }] } } }] },
@@ -191,6 +312,6 @@ class BadgeCardEditor extends HTMLElement {
 customElements.define("badge-card", BadgeCard);
 customElements.define("badge-card-editor", BadgeCardEditor);
 window.customCards = window.customCards || [];
-window.customCards.push({ type: "badge-card", name: "Badge Card (FR)", description: "Derniers passages de badge par personne : heure relative et absolue, récents mis en avant.", preview: true });
+window.customCards.push({ type: "badge-card", name: "Badge Card (FR)", description: "Badges du portail : photo, derniers passages, droit d'accès et musique de chaque personne.", preview: true });
 console.info(`%c BADGE-CARD %c v${CARD_VERSION} `, "color:#fff;background:#0f9d63;font-weight:700;border-radius:3px 0 0 3px;padding:2px 4px", "color:#0f9d63;background:#fff;font-weight:700;border-radius:0 3px 3px 0;padding:2px 4px");
 }
