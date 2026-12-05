@@ -7,9 +7,10 @@
  * bandeau « vient de badger » en direct.
  * v2.1 : « Remplacer le badge » (le prochain badge lu sur le lecteur devient celui de la personne).
  * v2.2 : musique « Selon la saison » (4 musiques, une par saison, saison en cours mise en avant).
+ * v2.3 : onglet « Sonnette » (musique aléatoire à chaque appui : marche/arrêt, dernière musique, musiques du tirage).
  * Style verre, thème clair/sombre automatique, éditeur visuel, textes en français.
  */
-const CARD_VERSION = "2.2.0";
+const CARD_VERSION = "2.3.0";
 
 /* === NUANCE COMMUNE v2 (cartes Johan854) ===
  * Bloc identique dans toutes les cartes. Options : nuance, nuance_perso, intensite.
@@ -58,6 +59,10 @@ const DEFAULTS = {
   learn_entity: "input_text.badge_apprentissage", // prénom (slug) qui attend son nouveau badge
   learn_message: "input_text.badge_apprentissage_message", // résultat « slug|ok|texte »
   season_entity: "sensor.saison_meteo", // saison en cours (spring/summer/autumn/winter ou en français)
+  doorbell_entity: "binary_sensor.portail_visiteur", // bouton de sonnette
+  doorbell_random: "input_boolean.sonnette_musique_aleatoire", // musique aléatoire marche/arrêt (onglet affiché s'il existe)
+  doorbell_last: "input_text.sonnette_derniere_musique", // dernière musique jouée (entity_id)
+  doorbell_excluded: "input_text.sonnette_musiques_exclues", // musiques retirées du tirage, « noel,dracula »
 };
 const SEASON_CHOICE = "Selon la saison";
 /* [clé de l'entité, valeurs reconnues dans le capteur de saison, libellé, icône] */
@@ -119,7 +124,8 @@ class BadgeCard extends HTMLElement {
   set hass(hass) {
     this._hass = hass; if (!this._config) return;
     const c = this._config;
-    const ids = this._people().flatMap((p) => [p.entity, p.autorise, p.musique, p.numero, ...Object.values(p.saisons || {})]).concat(c.live_entity || [], c.learn_entity || [], c.learn_message || [], c.season_entity || []);
+    const ids = this._people().flatMap((p) => [p.entity, p.autorise, p.musique, p.numero, ...Object.values(p.saisons || {})])
+      .concat(c.live_entity || [], c.learn_entity || [], c.learn_message || [], c.season_entity || [], c.doorbell_entity || [], c.doorbell_random || [], c.doorbell_last || [], c.doorbell_excluded || []);
     const sig = ids.map((e) => { const s = e && hass.states[e]; return s ? s.state + "|" + s.last_changed : "x"; }).join(";") + (this._isDark() ? "d" : "l");
     if (sig !== this._sig) { this._sig = sig; this._render(); }
   }
@@ -161,6 +167,37 @@ class BadgeCard extends HTMLElement {
   }
   _call(domain, service, data) { if (this._hass) this._hass.callService(domain, service, data); }
   _more(entityId) { this.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId }, bubbles: true, composed: true })); }
+  /* Musiques de l'ESP : interrupteurs <music_prefix>*, sauf mute */
+  _bellTracks(h) {
+    const pre = this._config.music_prefix || "";
+    const list = Object.keys(h.states).filter((k) => pre && k.startsWith(pre) && !/mute/i.test(k)).map((k) => ({ key: k.slice(pre.length), entity: k, name: String(h.states[k].attributes.friendly_name || k) }));
+    const first = list.length > 1 && list.every((t) => t.name.split(" ")[0] === list[0].name.split(" ")[0]) ? list[0].name.split(" ")[0] + " " : "";
+    return list.map((t) => ({ ...t, name: first && t.name.startsWith(first) ? t.name.slice(first.length) : t.name }));
+  }
+  _bell(c, h, now) {
+    const rnd = h.states[c.doorbell_random], on = rnd && rnd.state === "on";
+    const db = c.doorbell_entity && h.states[c.doorbell_entity];
+    const ring = db && db.state === "on" ? "Ça sonne !" : db ? rel(new Date(db.last_changed), now) : "";
+    const tracks = this._bellTracks(h);
+    const exS = c.doorbell_excluded && h.states[c.doorbell_excluded];
+    const ex = new Set(exS ? String(exS.state || "").split(",").map((x) => x.trim()).filter((x) => x && !EMPTY.includes(x)) : []);
+    const lastS = c.doorbell_last && h.states[c.doorbell_last], lastE = lastS && h.states[lastS.state] ? lastS.state : "";
+    const lastT = tracks.find((t) => t.entity === lastE);
+    const nIn = tracks.filter((t) => !ex.has(t.key)).length;
+    return `<div class="bell${on ? "" : " dis"}">
+      <div class="card">
+        <div class="stat"><span class="av"><ha-icon icon="mdi:bell"></ha-icon></span><span class="who"><b>Dernier appui</b><small>${esc(ring ? ring.charAt(0).toUpperCase() + ring.slice(1) : "Inconnu")}${db && db.state !== "on" ? ` · ${esc(abs(new Date(db.last_changed), now))}` : ""}</small></span></div>
+        <button class="ctl sw ${on ? "on" : ""}" data-act="bell" data-e="${esc(c.doorbell_random)}" role="switch" aria-checked="${on}">
+          <ha-icon icon="mdi:music-circle"></ha-icon><span class="lbl">Musique aléatoire${on ? "" : " (arrêtée)"}</span><span class="knob"><i></i></span></button>
+        ${lastT ? `<div class="ctl music"><ha-icon icon="mdi:history"></ha-icon><span class="lbl" style="flex:1;font-weight:600;font-size:.92em">Dernière : ${esc(lastT.name)}</span>
+          <button class="play" data-act="play" data-m="${esc(lastT.key)}" data-raw="1" aria-label="Écouter"><ha-icon icon="mdi:play"></ha-icon></button></div>` : ""}
+      </div>
+      ${exS && tracks.length ? `<div class="card">
+        <div class="sub"><span>Musiques du tirage · ${nIn} / ${tracks.length}</span><span><button data-act="chips-all">Toutes</button></span></div>
+        <div class="chips">${tracks.map((t) => `<button class="chip${ex.has(t.key) ? " off" : ""}${t.entity === lastE ? " last" : ""}" data-act="chip" data-k="${esc(t.key)}" aria-pressed="${!ex.has(t.key)}">${esc(t.name)}</button>`).join("")}</div>
+      </div>` : ""}
+    </div>`;
+  }
   _render() {
     const c = this._config, h = this._hass; if (!c || !h) return;
     const dark = this._isDark(), now = new Date();
@@ -205,6 +242,8 @@ class BadgeCard extends HTMLElement {
       const txt = unk ? "Badge inconnu au portail" : r && r.blocked ? `${who} : accès refusé` : `${who} vient de badger`;
       live = `<div class="live ${cls}"><ha-icon icon="${cls === "ok" ? "mdi:door-open" : "mdi:shield-alert"}"></ha-icon><span>${esc(txt)}</span></div>`;
     }
+    const db = c.doorbell_entity && h.states[c.doorbell_entity];
+    if (db && db.state === "on" && !live) live = `<div class="live ring"><ha-icon icon="mdi:bell-ring"></ha-icon><span>On sonne au portail !</span></div>`;
     if (learning) live = `<div class="live learn"><ha-icon icon="mdi:contactless-payment"></ha-icon><span>${esc(`Passe le nouveau badge${lr ? " de " + lr.name : ""} sur le lecteur…`)}</span></div>`;
 
     const html = rows.map((r) => {
@@ -242,6 +281,12 @@ class BadgeCard extends HTMLElement {
           ${hasCtl ? `<ha-icon class="chev" icon="mdi:chevron-down"></ha-icon>` : ""}</button>${panel}</div>`;
     }).join("");
 
+    const hasBell = !!(c.doorbell_random && h.states[c.doorbell_random]);
+    const tab = hasBell && this._tab === "sonnette" ? "sonnette" : "badges";
+    const tabs = hasBell ? `<div class="tabs" role="tablist">
+      <button role="tab" class="${tab === "badges" ? "on" : ""}" aria-selected="${tab === "badges"}" data-act="tab" data-t="badges"><ha-icon icon="mdi:badge-account-horizontal"></ha-icon>Badges</button>
+      <button role="tab" class="${tab === "sonnette" ? "on" : ""}" aria-selected="${tab === "sonnette"}" data-act="tab" data-t="sonnette"><ha-icon icon="mdi:bell"></ha-icon>Sonnette</button></div>` : "";
+    const body = tab === "sonnette" ? this._bell(c, h, now) : (html || `<div class="empty">Ajoute des personnes dans la configuration.</div>`);
     const head = c.image
       ? `<div class="hero" style="--ih:${Math.max(60, Number(c.image_height) || 170)}px"><img src="${esc(c.image)}" alt="" style="object-position:${esc(c.image_position || "center")}"><div class="shade"></div>
           <div class="ht"><b>${esc(c.title)}</b><small>${esc(sub)}</small></div>${live}</div>`
@@ -277,7 +322,7 @@ class BadgeCard extends HTMLElement {
       .item.blocked .av { background:color-mix(in srgb,var(--bg-ko) 22%,transparent); color:var(--bg-ko); }
       .item.old:not(.open), .item.none:not(.open) { opacity:.55; }
       .item.recent .av { animation:bg-pulse 2.4s ease-out infinite; } @keyframes bg-pulse { 0% { box-shadow:0 0 0 0 color-mix(in srgb, var(--bg-ok) 55%, transparent); } 100% { box-shadow:0 0 0 .7em transparent; } }
-      @media (prefers-reduced-motion: reduce) { .item.recent .av, .live, .badge.wait ha-icon { animation:none; } }
+      @media (prefers-reduced-motion: reduce) { .item.recent .av, .live, .live ha-icon, .badge.wait ha-icon { animation:none; } }
       .panel { display:flex; flex-direction:column; gap:.5em; padding:0 .85em .8em; animation:bg-in .2s ease-out; }
       .ctl { display:flex; align-items:center; gap:.6em; padding:.55em .7em; border-radius:.8em; background:var(--bg-fill); }
       .sw .lbl { flex:1; font-weight:600; font-size:.92em; } .sw ha-icon { color:var(--bg-ko); } .sw.on ha-icon { color:var(--bg-ok); }
@@ -304,13 +349,31 @@ class BadgeCard extends HTMLElement {
       .msg { display:flex; align-items:center; gap:.45em; font-size:.85em; font-weight:600; padding:.45em .7em; border-radius:.8em; } .msg ha-icon { --mdc-icon-size:1.15em; }
       .msg.ok { color:var(--bg-ok); background:color-mix(in srgb,var(--bg-ok) 14%,transparent); } .msg.ko { color:var(--bg-ko); background:color-mix(in srgb,var(--bg-ko) 14%,transparent); }
       .live.learn { background:color-mix(in srgb,var(--bg-acc) 85%,transparent); }
+      .live.ring { background:color-mix(in srgb,#e8902c 88%,transparent); } .live.ring ha-icon { animation:bg-ring .5s ease-in-out infinite alternate; }
+      @keyframes bg-ring { from { transform:rotate(-14deg); } to { transform:rotate(14deg); } }
+      .tabs { display:flex; gap:.3em; padding:.25em; border-radius:1em; background:var(--bg-fill); }
+      .tabs button { flex:1; display:flex; align-items:center; justify-content:center; gap:.4em; padding:.5em; border-radius:.8em; font-weight:600; font-size:.9em; color:var(--bg-muted); }
+      .tabs button.on { background:var(--bg-glass); color:var(--bg-text); box-shadow:0 1px 4px rgba(0,0,0,.12); } .tabs button.on ha-icon { color:var(--bg-acc); }
+      .bell { display:flex; flex-direction:column; gap:.55em; }
+      .bell .card { padding:.75em .85em; border-radius:1em; background:var(--bg-glass); border:1px solid var(--bg-glass-b); -webkit-backdrop-filter:blur(18px) saturate(140%); backdrop-filter:blur(18px) saturate(140%); display:flex; flex-direction:column; gap:.55em; }
+      .bell .stat { display:flex; align-items:center; gap:.7em; } .bell .stat .av { background:color-mix(in srgb,#e8902c 22%,transparent); color:#e8902c; }
+      .bell .stat .who small { white-space:normal; }
+      .bell .sw.on ha-icon { color:var(--bg-ok); } .bell .sw ha-icon { color:var(--bg-muted); }
+      .bell .sub { display:flex; align-items:center; justify-content:space-between; font-size:.82em; font-weight:650; color:var(--bg-muted); padding:0 .2em; }
+      .bell .sub button { font-size:1em; color:var(--bg-acc); font-weight:650; }
+      .chips { display:flex; flex-wrap:wrap; gap:.4em; }
+      .chip { font-size:.8em; font-weight:600; padding:.4em .75em; border-radius:2em; background:color-mix(in srgb,var(--bg-acc) 16%,transparent); color:var(--bg-text); border:1px solid color-mix(in srgb,var(--bg-acc) 40%,transparent); }
+      .chip.off { background:transparent; color:var(--bg-muted); border-color:var(--bg-glass-b); text-decoration:line-through; opacity:.75; }
+      .chip.last { box-shadow:0 0 0 2px var(--bg-acc); }
+      .bell.dis .chips, .bell.dis .sub { opacity:.5; }
       .more { align-self:flex-end; display:flex; align-items:center; gap:.3em; font-size:.8em; color:var(--bg-muted); padding:.2em .3em; } .more ha-icon { --mdc-icon-size:1.1em; }
       .empty { color:var(--bg-muted); text-align:center; padding:.6em; font-size:.85em; }
       @container (max-width: 340px) { .when { font-size:.8em; } .row { gap:.6em; padding:.55em .7em; } }
     </style>
     <ha-card class="${dark ? "dark" : "light"}" style="${gvStyle(c, dark)}">
       ${head}
-      ${html || `<div class="empty">Ajoute des personnes dans la configuration.</div>`}
+      ${tabs}
+      ${body}
     </ha-card>`;
 
     const root = this.shadowRoot;
@@ -320,6 +383,18 @@ class BadgeCard extends HTMLElement {
       el.addEventListener("click", (ev) => {
         ev.stopPropagation();
         if (act === "toggle") { this._open = this._open === e ? null : e; this._sig = ""; this._render(); }
+        else if (act === "tab") { this._tab = el.dataset.t; this._sig = ""; this._render(); }
+        else if (act === "bell") this._call("input_boolean", "toggle", { entity_id: e });
+        else if (act === "chip" || act === "chips-all" || act === "chips-none") {
+          const ce = this._config.doorbell_excluded, cs = ce && this._hass.states[ce]; if (!cs) return;
+          const all = this._bellTracks(this._hass).map((t) => t.key);
+          let ex = new Set(String(cs.state || "").split(",").map((x) => x.trim()).filter((x) => x && !EMPTY.includes(x)));
+          if (act === "chips-all") ex = new Set();
+          else if (act === "chips-none") ex = new Set(all);
+          else if (ex.has(el.dataset.k)) ex.delete(el.dataset.k);
+          else { if (all.filter((k) => !ex.has(k)).length <= 1) return; ex.add(el.dataset.k); } // garder au moins 1 musique
+          this._call("input_text", "set_value", { entity_id: ce, value: [...ex].join(",").slice(0, 255) });
+        }
         else if (act === "more") this._more(e);
         else if (act === "droit") this._call("input_boolean", "toggle", { entity_id: e });
         else if (act === "learn" && this._config.learn_entity) this._call("input_text", "set_value", { entity_id: this._config.learn_entity, value: el.dataset.s });
@@ -335,7 +410,8 @@ class BadgeCard extends HTMLElement {
 }
 
 const LABELS = { ...GV_LABELS, title: "Titre", people: "Personnes (entités « dernier pointage »)", recent_minutes: "Passage récent (minutes)", old_days: "Estompé après (jours)", sort_by_recent: "Trier du plus récent au plus ancien", time_source: "Source de l'heure", empty_text: "Texte si aucun passage", theme: "Thème",
-  image: "Photo du portail (ex. /local/image/portail.jpg)", image_height: "Hauteur de la photo (px)", image_position: "Cadrage de la photo", controls: "Droit d'accès et musique réglables", live_entity: "Capteur du badge lu (bandeau en direct)", music_prefix: "Préfixe des interrupteurs de musique", learn_entity: "Entité « enregistrement en cours » (remplacer le badge)", learn_message: "Entité « résultat de l'enregistrement »", season_entity: "Capteur de saison (musique « Selon la saison »)" };
+  image: "Photo du portail (ex. /local/image/portail.jpg)", image_height: "Hauteur de la photo (px)", image_position: "Cadrage de la photo", controls: "Droit d'accès et musique réglables", live_entity: "Capteur du badge lu (bandeau en direct)", music_prefix: "Préfixe des interrupteurs de musique", learn_entity: "Entité « enregistrement en cours » (remplacer le badge)", learn_message: "Entité « résultat de l'enregistrement »", season_entity: "Capteur de saison (musique « Selon la saison »)",
+  doorbell_entity: "Bouton de sonnette", doorbell_random: "Interrupteur « musique aléatoire » (affiche l'onglet Sonnette)", doorbell_last: "Entité « dernière musique jouée »", doorbell_excluded: "Entité « musiques exclues du tirage »" };
 class BadgeCardEditor extends HTMLElement {
   setConfig(config) { this._config = { ...DEFAULTS, ...config }; this._keep = (config.people || []).filter((x) => x && typeof x === "object"); if (!this._form) this._build(); else this._form.data = this._data(); }
   set hass(h) { this._hass = h; if (this._form) this._form.hass = h; }
@@ -357,6 +433,11 @@ class BadgeCardEditor extends HTMLElement {
         { name: "learn_entity", selector: { entity: { domain: ["input_text"] } } },
         { name: "learn_message", selector: { entity: { domain: ["input_text"] } } },
         { name: "season_entity", selector: { entity: { domain: ["sensor", "input_select", "select"] } } }] },
+      { type: "expandable", name: "", title: "Onglet Sonnette", schema: [
+        { name: "doorbell_entity", selector: { entity: { domain: ["binary_sensor", "event", "sensor"] } } },
+        { name: "doorbell_random", selector: { entity: { domain: ["input_boolean"] } } },
+        { name: "doorbell_last", selector: { entity: { domain: ["input_text"] } } },
+        { name: "doorbell_excluded", selector: { entity: { domain: ["input_text"] } } }] },
       { type: "grid", name: "", schema: [{ name: "recent_minutes", selector: { number: { min: 1, max: 1440, mode: "box" } } }, { name: "old_days", selector: { number: { min: 1, max: 365, mode: "box" } } },
         { name: "time_source", selector: { select: { mode: "dropdown", options: [{ value: "auto", label: "Automatique (valeur de l'entité)" }, { value: "value", label: "Valeur uniquement" }, { value: "changed", label: "Date de dernier changement" }] } } },
         { name: "theme", selector: { select: { mode: "dropdown", options: [{ value: "auto", label: "Automatique" }, { value: "light", label: "Clair" }, { value: "dark", label: "Sombre" }] } } }] },
@@ -378,6 +459,6 @@ class BadgeCardEditor extends HTMLElement {
 customElements.define("badge-card", BadgeCard);
 customElements.define("badge-card-editor", BadgeCardEditor);
 window.customCards = window.customCards || [];
-window.customCards.push({ type: "badge-card", name: "Badge Card (FR)", description: "Badges du portail : photo, derniers passages, droit d'accès, musique (fixe ou selon la saison) et remplacement du badge de chaque personne.", preview: true });
+window.customCards.push({ type: "badge-card", name: "Badge Card (FR)", description: "Badges du portail : photo, derniers passages, droit d'accès, musique (fixe ou selon la saison), remplacement du badge, onglet sonnette.", preview: true });
 console.info(`%c BADGE-CARD %c v${CARD_VERSION} `, "color:#fff;background:#0f9d63;font-weight:700;border-radius:3px 0 0 3px;padding:2px 4px", "color:#0f9d63;background:#fff;font-weight:700;border-radius:0 3px 3px 0;padding:2px 4px");
 }

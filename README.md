@@ -7,6 +7,7 @@ Carte Home Assistant « **badges du portail** » : photo du portail en tête, un
 - **Droit d'accès** : un appui sur une personne ouvre son panneau avec l'interrupteur « Accès autorisé / Badge bloqué ». Les badges bloqués sont signalés en rouge.
 - **Musique** de chaque personne : liste déroulante pour la changer, bouton ▶ pour l'écouter sur l'enceinte du portail.
 - **Bandeau en direct** : « Johan vient de badger », « accès refusé » ou « Badge inconnu » pendant le passage.
+- **Onglet Sonnette** (v2.3) : affiché si l'interrupteur de musique aléatoire existe. Dernier appui sur la sonnette, marche/arrêt de la musique aléatoire, dernière musique jouée (▶ pour la réécouter) et musiques du tirage (un appui sur une musique la retire ou la remet). Bandeau « On sonne au portail ! » pendant un appui.
 - **Musique selon la saison** (v2.2) : choisir « Selon la saison » dans la musique d'une personne affiche ses 4 musiques (printemps, été, automne, hiver), la saison en cours mise en avant, chacune avec son bouton ▶.
 - **Remplacer le badge** (v2.1) : bouton dans le panneau de la personne ; le prochain badge passé sur le lecteur devient le sien (1 minute maximum, bouton Annuler). Le résultat s'affiche dans le panneau (« Nouveau badge enregistré » ou « Ce badge est déjà celui de … »).
 
@@ -64,6 +65,10 @@ Le bouton ▶ allume l'interrupteur `music_prefix` + nom de la musique en slug (
 | `live_entity` | – | Capteur du nom du badge lu (ex. `sensor.nom_du_badge`) pour le bandeau en direct |
 | `music_prefix` | `switch.espbadgesportail_` | Début des interrupteurs de musique de l'ESP |
 | `season_entity` | `sensor.saison_meteo` | Saison en cours (`spring`/`summer`/`autumn`/`winter` ou en français) |
+| `doorbell_entity` | `binary_sensor.portail_visiteur` | Bouton de sonnette |
+| `doorbell_random` | `input_boolean.sonnette_musique_aleatoire` | Musique aléatoire marche/arrêt (l'onglet Sonnette n'apparaît que si elle existe) |
+| `doorbell_last` | `input_text.sonnette_derniere_musique` | Dernière musique jouée (entity_id de l'interrupteur) |
+| `doorbell_excluded` | `input_text.sonnette_musiques_exclues` | Musiques retirées du tirage, fins de noms séparées par des virgules (`noel,dracula`) |
 | `learn_entity` | `input_text.badge_apprentissage` | Personne qui attend son nouveau badge |
 | `learn_message` | `input_text.badge_apprentissage_message` | Résultat du dernier enregistrement |
 | `recent_minutes` | `60` | Un passage plus récent est mis en avant |
